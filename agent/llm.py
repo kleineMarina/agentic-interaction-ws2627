@@ -3,15 +3,19 @@
 import json
 import time
 from datetime import date
+import sys
 
 from openai import OpenAI, BadRequestError
 
-from agent.tools import CALENDAR_TOOL, get_calendar_day, WEATHER_TOOL, get_weather, TRAIN_TOOL, get_train_connection
+from agent.tools import TOOLS, TOOL_SCHEMAS, IRREVERSIBLE_TOOLS
+from agent.config import Config
+from agent.run_log import RunLogger
 
 SYSTEM_PROMPT = (
     'You are a day and travel planning assistant. '
     'Use get_calendar_day for appointments, get_weather for the weather forecast '
-    'and get_train_connection for train connections. '
+    'and get_train_connection for train connections '
+    'and create_appointment to add an appointment to the calendar. '
     'The user lives in Ulm. If the user does not say where a trip starts, '
     'assume Ulm and mention this assumption in the answer. '
     'Give cities by their local name, e.g. München instead of Munich. '
@@ -28,8 +32,65 @@ SYSTEM_PROMPT = (
 MAX_STEPS = 10
 
 
+def ask_approval(name:str, args: dict, config: Config, logger: RunLogger) -> bool:
+    """Preview condition: shows the planned action on stderr and asks the user for approval.
+
+    Logs approval_request, then approval_granted or approval_denied.
+    No input at all (stdin closed) counts as not approved.
+
+    Args:
+        name (str): the name of the tool the model wants to call, e.g. "create_appointment"
+        args (dict): the values the model wants to call the tool with,
+            e.g. {"date": "2026-10-29", "title": "Buffer", "start": "17:00", "end": "18:00"}
+        config (Config): settings from .env and the command line (the Config dataclass from config.py)
+        logger (RunLogger): the logger of this run
+
+    Returns:
+        bool: True if the action was approved (a "y" answer or AUTO_APPROVE=1), False otherwise
+    """
+    print(f'Plan: {name} with {json.dumps(args, ensure_ascii=False)}', file=sys.stderr)
+    logger.log('approval_request', tool=name, args=args)
+
+    if config.AUTO_APPROVE:
+        approved = True
+    else:
+        print('Carry out this action [y/N]? ', end='', file=sys.stderr, flush=True)
+        answer = sys.stdin.readline().strip().lower()
+        approved = answer in ('y', 'yes', 'j', 'ja')
+
+    if approved:
+        logger.log('approval_granted', tool=name, args=args)
+    else:
+        logger.log('approval_denied', tool=name, args=args)
+
+    return approved
+
+def report_action(name: str, args: dict, result: dict) -> None:
+    """Direct condition: reports on stderr what was carried out, after the tool has run.
+
+    Args:
+        name (str): the name of the tool that was run, e.g. "create_appointment"
+        args (dict): the values the tool was called with
+        result (dict): what the tool returned, e.g. {"created": True, "appointment": {...}}
+    """
+    print(f'Done: {name} with {json.dumps(args, ensure_ascii=False)} -> '
+          f'{json.dumps(result, ensure_ascii=False)}', file=sys.stderr)
+
 def run_tool(tool_call, config, logger):
-    """Runs one tool call requested by the model and returns the result as a JSON string."""
+    """Runs one tool call requested by the model and returns the result as a JSON string.
+
+    Irreversible tools (IRREVERSIBLE_TOOLS) are only run after approval in the preview
+    condition; in the direct condition they are run and reported afterwards.
+    Every call is logged as tool_call and then tool_result or error.
+
+    Args:
+        tool_call: one tool call from the model's reply (name and JSON arguments)
+        config (Config): settings, used for DATA_BASE_URL, CONDITION and AUTO_APPROVE
+        logger (RunLogger): the logger of this run
+
+    Returns:
+        str: the tool result as JSON text, which goes back to the model as the tool message
+    """
     name = tool_call.function.name
 
     # The model may send invalid JSON as arguments: keep the raw text instead of crashing
@@ -42,14 +103,17 @@ def run_tool(tool_call, config, logger):
     event = 'tool_result'
     start = time.perf_counter()
     try:
-        if name == 'get_calendar_day':
-            result = get_calendar_day(args['date'], config.DATA_BASE_URL)
-        elif name == 'get_weather':
-            result = get_weather(args['date'], args['city'], config.DATA_BASE_URL)
-        elif name == 'get_train_connection':
-            result = get_train_connection(args['date'],args['start_location'], args['end_location'], config.DATA_BASE_URL)
-        else:
+        if name not in TOOLS:
             result = {'error': f'unknown tool: {name}'}
+        elif (name in IRREVERSIBLE_TOOLS and config.CONDITION == 'preview'
+            and not ask_approval(name, args, config, logger)):
+            result = {'approved': False, 'note': 'The user did not approve this action. It was not carried out.'}
+        else:
+            function = TOOLS[name][1]
+            result = function(**args, data_base_url=config.DATA_BASE_URL)
+
+            if name in IRREVERSIBLE_TOOLS and config.CONDITION == 'direct':
+                report_action(name, args, result)
     except Exception as e:
         event = 'error'
         result = {'error': str(e)}
@@ -62,7 +126,20 @@ def run_tool(tool_call, config, logger):
     
 
 def run_agent(question, config, logger):
-    """Agent loop: model -> tools -> model, until a final answer or the step limit."""
+    """Agent loop: model -> tools -> model, until a final answer or the step limit.
+
+    Args:
+        question (str): the user's question from the command line
+        config (Config): settings for the model, the data and the condition
+        logger (RunLogger): the logger of this run
+
+    Returns:
+        str: the model's final answer
+
+    Raises:
+        RuntimeError: if there is no answer after MAX_STEPS steps
+        BadRequestError: if the provider rejects a request for another reason than unparsable output
+    """
     start = time.perf_counter()
     logger.log('user_task', args={'task': question})
 
@@ -79,7 +156,7 @@ def run_agent(question, config, logger):
         model_ok = True
         try:
             response = client.chat.completions.create(
-                model=config.MODEL, messages=messages, tools=[CALENDAR_TOOL, WEATHER_TOOL, TRAIN_TOOL]
+                model=config.MODEL, messages=messages, tools=TOOL_SCHEMAS
             )
             message = response.choices[0].message
         except BadRequestError as e:

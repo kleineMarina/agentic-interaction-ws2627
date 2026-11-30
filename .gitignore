@@ -9,3 +9,6 @@ logs/
 
 # Python cache
 __pycache__/
+
+# Calendar
+var/
