@@ -263,34 +263,111 @@ def add_appointment(path, entry):
 
     return ret
 
+def to_time(text):
+    """Turns a time like "09:00" into a time object, so that times can be compared correctly.
+
+    Args:
+        text (str): the time, format HH:MM
+
+    Returns:
+        datetime.time: the time object
+    """
+    return datetime.strptime(text, '%H:%M').time()
+
+
+def load_created_appointments(path, date):
+    """Reads the appointments of one day that the agent has already created in var/calendar.jsonl.
+
+    Args:
+        path (Path): the calendar file, var/calendar.jsonl
+        date (str): the day, format YYYY-MM-DD
+
+    Returns:
+        list: the created appointments of that day; empty if the file does not exist yet
+    """
+    appointments = []
+    if path.exists():
+        with open(path, encoding='utf-8') as file:
+            for line in file:
+                if line.strip():
+                    entry = json.loads(line)
+                    if entry.get('date') == date:
+                        appointments.append(entry)
+
+    return appointments
+
+
+def find_overlap(date, start, end, data_base_url, path):
+    """Looks for an existing appointment that overlaps the time from start to end on that day.
+
+    Checks the mock calendar and the appointments already created in var/calendar.jsonl.
+    Two appointments overlap if one starts before the other ends; touching ones (e.g. 16:00-17:00
+    and 17:00-18:00) do not overlap. An all-day appointment overlaps everything.
+
+    Args:
+        date (str): the day, format YYYY-MM-DD
+        start (str): the start time, format HH:MM
+        end (str): the end time, format HH:MM
+        data_base_url (str): the base URL of the data repository (DATA_BASE_URL)
+        path (Path): the calendar file, var/calendar.jsonl
+
+    Returns:
+        dict or None: the first overlapping appointment, or None if there is none
+    """
+    calendar = get_calendar_day(date, data_base_url)
+    existing = calendar['data']['events'] if calendar.get('found') else []
+    existing = existing + load_created_appointments(path, date)
+
+    conflict = None
+    for event in existing:
+        overlaps = event.get('all_day') or (to_time(start) < to_time(event['end'])
+                                            and to_time(event['start']) < to_time(end))
+        if overlaps and conflict is None:
+            conflict = event
+
+    return conflict
+
+
 def create_appointment(date: str, title: str, start: str, end: str, data_base_url: str, location: str = '') -> dict:
     """Tool (irreversible): creates an appointment in var/calendar.jsonl.
 
     Listed in IRREVERSIBLE_TOOLS, so run_tool asks for approval first in the preview condition.
+    Nothing is written if the end is not after the start, or if the appointment would overlap an
+    existing one (mock calendar or var/calendar.jsonl); the code decides this, not the model.
 
     Args:
         date (str): the day, format YYYY-MM-DD
         title (str): the title of the appointment, e.g. "Buffer"
         start (str): the start time, format HH:MM
         end (str): the end time, format HH:MM
-        data_base_url (str): not used; accepted because run_tool passes it to every tool
+        data_base_url (str): the base URL of the data repository, used to check for overlaps
         location (str, optional): where the appointment takes place, e.g. "online"; "" if unknown
 
     Returns:
-        dict: the result of add_appointment, or {"error": ...} for a wrong date or time format
+        dict: the result of add_appointment; {"created": False, "reason": ...} if it would overlap
+            or ends before it starts; {"error": ...} for a wrong date or time format
     """
     correct_date = check_date_format(date)
     correct_start_time = check_time_format(start)
     correct_end_time = check_time_format(end)
 
     if correct_date and correct_start_time and correct_end_time:
-        
         folder = Path(__file__).parent.parent / 'var'
         folder.mkdir(exist_ok=True)
         path = folder / 'calendar.jsonl'
-        # same fields as the appointments in the mock data (start, end, title, location), plus the date
-        entry = {'date': date, 'start': start, 'end': end, 'title': title, 'location': location}
-        ret = add_appointment(path, entry)
+
+        if to_time(start) >= to_time(end):
+            ret = {'created': False, 'reason': f'the end {end} is not after the start {start}; nothing was created'}
+        else:
+            conflict = find_overlap(date, start, end, data_base_url, path)
+            if conflict is not None:
+                ret = {'created': False,
+                       'reason': f"{start}-{end} overlaps with '{conflict['title']}' "
+                                 f"{conflict['start']}-{conflict['end']}; nothing was created"}
+            else:
+                # same fields as the appointments in the mock data (start, end, title, location), plus the date
+                entry = {'date': date, 'start': start, 'end': end, 'title': title, 'location': location}
+                ret = add_appointment(path, entry)
     else:
         ret = {'error': 'date must be YYYY-MM-DD, start and end must be HH:MM'}
 

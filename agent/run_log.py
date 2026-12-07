@@ -7,15 +7,18 @@ from pathlib import Path
 class RunLogger:
     """Writes the log of one run as JSONL: one file per run in logs/, one JSON line per event."""
 
-    def __init__(self, model, condition):
+    def __init__(self, model, condition, origin='request'):
         """Creates the log file for a new run.
 
         Args:
             model (str): the model name, written into every log line
             condition (str): the study condition, written into every log line
+            origin (str, optional): how the run was started, written into every log line:
+                "request" (a question from the user) or "trigger" (python -m agent --trigger)
         """
         self.model = model
         self.condition = condition
+        self.origin = origin
         self.run_id = uuid.uuid4().hex
         self.folder = Path(__file__).parent.parent / 'logs'
         self.folder.mkdir(exist_ok=True) # exist_ok=True --> no error if folder already exists
@@ -28,7 +31,8 @@ class RunLogger:
 
         Args:
             event (str): what happened, e.g. "user_task", "tool_call", "tool_result",
-                "approval_request", "approval_granted", "approval_denied", "error", "final"
+                "approval_request", "approval_granted", "approval_denied", "error", "final",
+                "trigger", "quiet time", "no signal"
             tool (str, optional): the tool involved
             args (dict, optional): the arguments of the tool call or the user task
             ok (bool, optional): whether the step succeeded
@@ -44,6 +48,7 @@ class RunLogger:
             'ok': ok,
             'model': self.model,
             'condition': self.condition,
+            'origin': self.origin,
             'duration_ms': duration_ms,
             'error': error,
         }

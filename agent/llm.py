@@ -66,15 +66,24 @@ def ask_approval(name:str, args: dict, config: Config, logger: RunLogger) -> boo
     return approved
 
 def report_action(name: str, args: dict, result: dict) -> None:
-    """Direct condition: reports on stderr what was carried out, after the tool has run.
+    """Direct condition: reports on stderr what happened, after the tool has run.
+
+    The report starts with "Done" only if something was actually created; otherwise it says
+    "Not carried out" with the tool's reason (e.g. an overlap) or "Failed" with the error.
 
     Args:
         name (str): the name of the tool that was run, e.g. "create_appointment"
         args (dict): the values the tool was called with
         result (dict): what the tool returned, e.g. {"created": True, "appointment": {...}}
     """
-    print(f'Done: {name} with {json.dumps(args, ensure_ascii=False)} -> '
-          f'{json.dumps(result, ensure_ascii=False)}', file=sys.stderr)
+    if result.get('created'):
+        status = 'Done'
+    elif 'error' in result:
+        status = f"Failed ({result['error']})"
+    else:
+        status = f"Not carried out ({result.get('reason', 'no reason given')})"
+
+    print(f'{status}: {name} with {json.dumps(args, ensure_ascii=False)}', file=sys.stderr)
 
 def run_tool(tool_call, config, logger):
     """Runs one tool call requested by the model and returns the result as a JSON string.
@@ -160,11 +169,15 @@ def run_agent(question, config, logger):
             )
             message = response.choices[0].message
         except BadRequestError as e:
-            if e.code != 'output_parse_failed':
+            # the model sometimes writes unusable output or broken tool-call JSON: retry this step;
+            # any other bad request (e.g. a mistake in our own request) still stops the run
+            retryable = (e.code in ('output_parse_failed', 'tool_use_failed')
+                         or 'Failed to parse tool call arguments' in str(e))
+            if not retryable:
                 raise
             model_ok = False
             logger.log('error', ok=False,
-                       error=f'step {step_count + 1}: model output could not be parsed, retrying')
+                       error=f'step {step_count + 1}: model output could not be used ({e.code}), retrying')
 
         if model_ok: 
             if message.tool_calls:
